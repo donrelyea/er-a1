@@ -1,0 +1,391 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (for example v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      ref: ${{ steps.tag.outputs.ref }}
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "Tag must match v* (got: $TAG)" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} was not found on the remote." >&2
+              exit 1
+            fi
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ref=${TAG}" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists. Builds will replace its zip assets."
+          else
+            gh release create "$TAG" \
+              --draft \
+              --verify-tag \
+              --latest=false \
+              --title "ER-A1 ${TAG}" \
+              --notes "Build in progress. The macOS and Windows zips are attached when both builds finish."
+          fi
+
+  macos:
+    needs: [resolve, prepare]
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      signed: ${{ steps.sign.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+
+      - name: Cache JUCE sources and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/build/_deps
+            ~/Library/Caches/ccache
+          key: juce-9.0.6-${{ runner.os }}-ccache-v1
+
+      - name: Tools
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then brew install ninja; fi
+          if ! command -v ccache >/dev/null 2>&1; then brew install ccache; fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then brew install ffmpeg; fi
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build build --parallel 3
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Render audition demos
+        run: |
+          mkdir -p demos
+          ./build/ERA1Render --demos demos
+          if command -v ffmpeg >/dev/null 2>&1; then
+            for wav in demos/*.wav; do
+              ffmpeg -y -loglevel error -i "$wav" -codec:a libmp3lame -qscale:a 4 "${wav%.wav}.mp3"
+            done
+          fi
+
+      - name: pluginval
+        run: |
+          curl -fsSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
+          unzip -q -o pluginval.zip
+          PLUGIN="$(find build -name 'ER-A1.vst3' -type d | head -n 1)"
+          echo "Validating $PLUGIN"
+          BIN="$(find . -path '*pluginval*' -type f -name pluginval | head -n 1)"
+          if [ -z "$BIN" ]; then
+            BIN="$(find . -name pluginval -type f | head -n 1)"
+          fi
+          echo "pluginval binary: $BIN"
+          "$BIN" --strictness-level 5 --skip-gui-tests --validate-in-process --timeout-ms 180000 "$PLUGIN"
+
+      - name: Stage bundles
+        run: |
+          mkdir -p dist/demos
+          VST3="$(find build -name 'ER-A1.vst3' -type d | head -n 1)"
+          AU="$(find build -name 'ER-A1.component' -type d | head -n 1)"
+          APP="$(find build -name 'ER-A1.app' -type d | head -n 1)"
+          cp -R "$VST3" dist/ER-A1.vst3
+          cp -R "$AU" dist/ER-A1.component
+          cp -R "$APP" dist/ER-A1.app
+          cp demos/* dist/demos/ || true
+          cp README.md LICENSES.md dist/
+
+      - name: Check signing secrets
+        id: sign
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$MACOS_CERT_P12_BASE64" ] && [ -n "$MACOS_CERT_PASSWORD" ] && [ -n "$APPLE_API_KEY_P8_BASE64" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER_ID" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets are not all present. Uploading an unsigned build."
+          fi
+
+      - name: Sign and notarize
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/sign-and-notarize.sh
+
+      - name: Zip artifact
+        run: |
+          cd dist
+          zip -r -q -y ../ER-A1-macOS-universal.zip .
+
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: gh release upload "$RELEASE_TAG" ER-A1-macOS-universal.zip --clobber
+
+  windows:
+    needs: [resolve, prepare]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      actions: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+
+      - name: Cache JUCE sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/_deps
+          key: juce-9.0.6-${{ runner.os }}-v1
+
+      - name: Configure
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MSBUILDDISABLENODEREUSE = '1'
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Unit tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: pluginval
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fsSL --retry 5 --retry-delay 2 -o pluginval_Windows.zip "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -Path pluginval_Windows.zip -DestinationPath pluginval -Force
+          Get-ChildItem -Path pluginval -Recurse -File | Unblock-File
+          $plugin = (Get-ChildItem -Path build -Recurse -Directory -Filter 'ER-A1.vst3' | Select-Object -First 1).FullName
+          if (-not $plugin) { throw 'VST3 bundle not found' }
+          $bin = (Get-ChildItem -Path pluginval -Recurse -Filter 'pluginval.exe' | Select-Object -First 1).FullName
+          if (-not $bin) { throw 'pluginval.exe not found' }
+          Write-Host "Validating $plugin"
+          Write-Host "pluginval binary: $bin"
+          & $bin --strictness-level 5 --skip-gui-tests --validate-in-process --timeout-ms 180000 "$plugin"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage bundles
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host 'VST3 bundles:'
+          Get-ChildItem -Path build -Recurse -Directory -Filter '*.vst3' | ForEach-Object { Write-Host $_.FullName }
+          Write-Host 'Executables:'
+          Get-ChildItem -Path build -Recurse -Filter '*.exe' | ForEach-Object { Write-Host $_.FullName }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $vst3 = Get-ChildItem -Path build -Recurse -Directory -Filter 'ER-A1.vst3' | Select-Object -First 1
+          if (-not $vst3) { throw 'VST3 bundle not found' }
+          Copy-Item -Recurse -Force $vst3.FullName (Join-Path $PWD 'dist\ER-A1.vst3')
+          $standalone = Get-ChildItem -Path build -Recurse -Filter 'ER-A1.exe' |
+            Where-Object { $_.FullName -notmatch '\.vst3' } |
+            Select-Object -First 1
+          if ($standalone) {
+            Copy-Item -Force $standalone.FullName (Join-Path $PWD 'dist\ER-A1.exe')
+            Write-Host "Staged standalone $($standalone.FullName)"
+          } else {
+            Write-Host 'Standalone exe was not built; the zip will not include it.'
+          }
+          Copy-Item -Force README.md, LICENSES.md dist
+          @(
+            'ER-A1 Windows x64'
+            ''
+            'Copy the ER-A1.vst3 folder into:'
+            ''
+            '    C:\Program Files\Common Files\VST3\'
+            ''
+            'Copying into Program Files may require administrator permission.'
+            'Then rescan plug-ins in your DAW.'
+            ''
+            'Copy the folder itself. The plug-in is that folder, not only the file inside it.'
+            ''
+            'ER-A1.exe is the standalone app. It can run from any folder and does not need to be installed.'
+          ) | Set-Content -Path dist\INSTALL-WINDOWS.txt -Encoding utf8NoBOM
+
+      - name: Zip artifact
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path ER-A1-Windows-x64.zip) { Remove-Item ER-A1-Windows-x64.zip -Force }
+          tar -a -c -f ER-A1-Windows-x64.zip -C dist .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $listing = @(tar -tf ER-A1-Windows-x64.zip)
+          $listing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($listing -match 'ER-A1\.vst3')) { throw 'zip is missing the VST3 bundle' }
+          if (-not ($listing -match 'INSTALL-WINDOWS\.txt')) { throw 'zip is missing INSTALL-WINDOWS.txt' }
+          if (-not ($listing -match 'README\.md')) { throw 'zip is missing README.md' }
+          if (-not ($listing -match 'LICENSES\.md')) { throw 'zip is missing LICENSES.md' }
+
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release upload $env:RELEASE_TAG ER-A1-Windows-x64.zip --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    needs: [resolve, prepare, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SIGNED: ${{ needs.macos.outputs.signed }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^project(ERA1 VERSION \([0-9.][0-9.]*\).*/\1/p' CMakeLists.txt)"
+          if [ -z "$VERSION" ]; then
+            echo "Could not read the project version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          names="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          printf '%s\n' "$names"
+          printf '%s\n' "$names" | grep -Fxq 'ER-A1-macOS-universal.zip'
+          printf '%s\n' "$names" | grep -Fxq 'ER-A1-Windows-x64.zip'
+
+          {
+            echo "ER-A1 ${TAG}"
+            echo
+            echo "Project version ${VERSION}."
+            echo
+            echo "Not affiliated with, endorsed by, or sponsored by Korg Inc. Korg and Electribe are trademarks of their respective owners."
+            echo
+            echo "Download the zips below without a GitHub account:"
+            echo
+            echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo
+            echo "## macOS"
+            echo
+            echo "\`ER-A1-macOS-universal.zip\` is a universal build (Apple silicon and Intel). It contains \`ER-A1.vst3\`, \`ER-A1.component\`, \`ER-A1.app\`, and demo audio."
+            echo
+            echo "Install:"
+            echo
+            echo '```'
+            echo "unzip ER-A1-macOS-universal.zip -d ER-A1-macOS"
+            echo "cp -R ER-A1-macOS/ER-A1.vst3 ~/Library/Audio/Plug-Ins/VST3/"
+            echo "cp -R ER-A1-macOS/ER-A1.component ~/Library/Audio/Plug-Ins/Components/"
+            echo '```'
+            echo
+            echo "The standalone \`ER-A1.app\` can live in \`/Applications\` or anywhere else. Then rescan plug-ins in the DAW."
+            echo
+            if [ "${SIGNED:-false}" = "true" ]; then
+              echo "This macOS build is Developer ID signed, notarized, and stapled."
+            else
+              echo "This macOS build is unsigned. After copying the bundles, clear the quarantine flag, then rescan:"
+              echo
+              echo '```'
+              echo "xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/ER-A1.vst3"
+              echo "xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/ER-A1.component"
+              echo '```'
+            fi
+            echo
+            echo "## Windows x64"
+            echo
+            echo "\`ER-A1-Windows-x64.zip\` contains \`ER-A1.vst3\`, \`ER-A1.exe\` when the standalone was built, \`README.md\`, \`LICENSES.md\`, and \`INSTALL-WINDOWS.txt\`."
+            echo
+            echo "1. Unzip the archive."
+            echo "2. Copy the \`ER-A1.vst3\` folder to \`C:\\Program Files\\Common Files\\VST3\\\`."
+            echo "   Copying into Program Files may require administrator permission."
+            echo "3. Rescan plug-ins in the DAW."
+            echo
+            echo "Copy the folder itself. The plug-in is that folder, not only the file inside it."
+            echo
+            echo "\`ER-A1.exe\` is the standalone app and can run from any folder."
+          } > release-notes.md
+
+          gh release edit "$TAG" \
+            --draft=false \
+            --latest \
+            --title "ER-A1 ${TAG}" \
+            --notes-file release-notes.md
+          echo "Published https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"

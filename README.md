@@ -1,10 +1,10 @@
 # ER-A1
 
-ER-A1 is a two-part analog-modeling instrument for macOS, inspired by the Korg Electribe EA-1 (1999).
+ER-A1 is a two-part analog-modeling instrument for macOS and Windows, inspired by the Korg Electribe EA-1 (1999).
 
 Not affiliated with, endorsed by, or sponsored by Korg Inc. Korg and Electribe are trademarks of their respective owners.
 
-It builds as a universal (arm64 + x86_64) VST3, AU, and standalone app.
+It builds as a universal (arm64 + x86_64) VST3, AU, and standalone app on macOS, and as an x64 VST3 and standalone app on Windows.
 
 A fresh instance is a MIDI instrument. Both parts play the notes a host sends,
 and the internal step sequencer stays off until you turn it on. That is the
@@ -13,7 +13,31 @@ it does not accept MIDI output from a VST plugin.
 
 The voice model is documented in [docs/HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md).
 
+## Downloads / Testing
+
+Public macOS and Windows builds are on the latest GitHub Release. Testers can
+download them without a GitHub account:
+
+<https://github.com/donrelyea/er-a1/releases/latest>
+
+- `ER-A1-macOS-universal.zip` is the universal (arm64 + x86_64) VST3, AU, and
+  standalone app. Install steps are in the next section. That zip is signed
+  and notarized when the Apple signing secrets are set; otherwise it is
+  unsigned, and the quarantine notes below apply.
+- `ER-A1-Windows-x64.zip` is the 64-bit VST3 and standalone. Copy the
+  `ER-A1.vst3` folder to `C:\Program Files\Common Files\VST3\`, then rescan
+  plug-ins in the DAW. `INSTALL-WINDOWS.txt` in the zip has the same steps.
+  `ER-A1.exe` is the standalone app and can run from any folder.
+
+Pull requests run `.github/workflows/macos.yml` and
+`.github/workflows/windows.yml` (Release build, unit tests, and pluginval at
+strictness 5). Pushing a `v*` tag runs `.github/workflows/release.yml`, which
+publishes both zips on that release. You can also run the release workflow by
+hand and pass an existing `v*` tag.
+
 ## Install
+
+macOS steps are below. Windows steps are in Downloads / Testing above.
 
 The GitHub Actions artifact `ER-A1-macOS-universal` is a zip of:
 
@@ -136,8 +160,9 @@ Short renders of several of those programs are in `demos/`. Panel shots are in
 
 ## Build
 
-JUCE 9.0.6 is fetched by CMake. You need a C++17 compiler, CMake 3.22 or
-newer, and Ninja.
+JUCE 9.0.6 is fetched by CMake. You need a C++17 compiler and CMake 3.22 or
+newer. The macOS CI build uses Ninja. The Windows CI build uses the Visual
+Studio generator and MSVC.
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -154,6 +179,15 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build --parallel 3
 ```
 
+On Windows, from a Visual Studio developer prompt or any shell where CMake can
+see MSVC:
+
+```bat
+cmake -S . -B build -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
 Pass `-DERA1_JUCE_PATH=/path/to/JUCE` to use a local JUCE 9.0.6 checkout
 instead of the download.
 
@@ -162,7 +196,10 @@ instead of the download.
 
 The macOS workflow is `.github/workflows/macos.yml`. It builds the universal
 binaries, runs the unit tests, renders demos, and runs pluginval at strictness
-5. The artifact is `ER-A1-macOS-universal`.
+5. The artifact is `ER-A1-macOS-universal`. The Windows workflow is
+`.github/workflows/windows.yml`. It builds Release x64, runs the unit tests,
+and runs pluginval at strictness 5. The artifact is `ER-A1-Windows-x64`.
+Tagged releases are published by `.github/workflows/release.yml`.
 
 ## License
 

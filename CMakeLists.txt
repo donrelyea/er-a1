@@ -113,3 +113,14 @@ if(APPLE)
     set_target_properties(ERA1 ERA1Shot PROPERTIES
         XCODE_ATTRIBUTE_CLANG_LINK_OBJC_RUNTIME YES)
 endif()
+
+if(MSVC)
+    # Without /utf-8 MSVC reads sources in the system code page and corrupts
+    # the non-ASCII panel strings. NOMINMAX keeps std::min and std::max intact.
+    target_compile_options(ERA1 PUBLIC /utf-8)
+    target_compile_definitions(ERA1 PUBLIC NOMINMAX)
+    foreach(tgt era_engine ERA1Tests ERA1Render ERA1Shot)
+        target_compile_options(${tgt} PRIVATE /utf-8)
+        target_compile_definitions(${tgt} PRIVATE NOMINMAX)
+    endforeach()
+endif()
