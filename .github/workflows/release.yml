@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - cursor/fix-release-draft-4a25
   workflow_dispatch:
     inputs:
       tag:
@@ -35,6 +37,10 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
+          elif [ "$REF_NAME" = "cursor/fix-release-draft-4a25" ]; then
+            # One-shot: this branch push republishes tag v1.0.0 after the
+            # prepare job failed. The plugin source is still that tag.
+            TAG="v1.0.0"
           else
             TAG="$REF_NAME"
           fi
