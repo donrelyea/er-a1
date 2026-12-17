@@ -1,0 +1,114 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  x64:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JUCE sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/build/_deps
+          key: juce-9.0.6-${{ runner.os }}-v1
+
+      - name: Configure
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MSBUILDDISABLENODEREUSE = '1'
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Unit tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: pluginval
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fsSL --retry 5 --retry-delay 2 -o pluginval_Windows.zip "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -Path pluginval_Windows.zip -DestinationPath pluginval -Force
+          Get-ChildItem -Path pluginval -Recurse -File | Unblock-File
+          $plugin = (Get-ChildItem -Path build -Recurse -Directory -Filter 'ER-A1.vst3' | Select-Object -First 1).FullName
+          if (-not $plugin) { throw 'VST3 bundle not found' }
+          $bin = (Get-ChildItem -Path pluginval -Recurse -Filter 'pluginval.exe' | Select-Object -First 1).FullName
+          if (-not $bin) { throw 'pluginval.exe not found' }
+          Write-Host "Validating $plugin"
+          Write-Host "pluginval binary: $bin"
+          & $bin --strictness-level 5 --skip-gui-tests --validate-in-process --timeout-ms 180000 "$plugin"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage bundles
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host 'VST3 bundles:'
+          Get-ChildItem -Path build -Recurse -Directory -Filter '*.vst3' | ForEach-Object { Write-Host $_.FullName }
+          Write-Host 'Executables:'
+          Get-ChildItem -Path build -Recurse -Filter '*.exe' | ForEach-Object { Write-Host $_.FullName }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $vst3 = Get-ChildItem -Path build -Recurse -Directory -Filter 'ER-A1.vst3' | Select-Object -First 1
+          if (-not $vst3) { throw 'VST3 bundle not found' }
+          Copy-Item -Recurse -Force $vst3.FullName (Join-Path $PWD 'dist\ER-A1.vst3')
+          $standalone = Get-ChildItem -Path build -Recurse -Filter 'ER-A1.exe' |
+            Where-Object { $_.FullName -notmatch '\.vst3' } |
+            Select-Object -First 1
+          if ($standalone) {
+            Copy-Item -Force $standalone.FullName (Join-Path $PWD 'dist\ER-A1.exe')
+            Write-Host "Staged standalone $($standalone.FullName)"
+          } else {
+            Write-Host 'Standalone exe was not built; the zip will not include it.'
+          }
+          Copy-Item -Force README.md, LICENSES.md dist
+          @(
+            'ER-A1 Windows x64'
+            ''
+            'Copy the ER-A1.vst3 folder into:'
+            ''
+            '    C:\Program Files\Common Files\VST3\'
+            ''
+            'Copying into Program Files may require administrator permission.'
+            'Then rescan plug-ins in your DAW.'
+            ''
+            'Copy the folder itself. The plug-in is that folder, not only the file inside it.'
+            ''
+            'ER-A1.exe is the standalone app. It can run from any folder and does not need to be installed.'
+          ) | Set-Content -Path dist\INSTALL-WINDOWS.txt -Encoding utf8NoBOM
+
+      - name: Zip artifact
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path ER-A1-Windows-x64.zip) { Remove-Item ER-A1-Windows-x64.zip -Force }
+          tar -a -c -f ER-A1-Windows-x64.zip -C dist .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $listing = @(tar -tf ER-A1-Windows-x64.zip)
+          $listing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($listing -match 'ER-A1\.vst3')) { throw 'zip is missing the VST3 bundle' }
+          if (-not ($listing -match 'INSTALL-WINDOWS\.txt')) { throw 'zip is missing INSTALL-WINDOWS.txt' }
+          if (-not ($listing -match 'README\.md')) { throw 'zip is missing README.md' }
+          if (-not ($listing -match 'LICENSES\.md')) { throw 'zip is missing LICENSES.md' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ER-A1-Windows-x64
+          path: ER-A1-Windows-x64.zip
+          if-no-files-found: error
