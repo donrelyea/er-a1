@@ -2,6 +2,7 @@
 
 #include "ParamIDs.h"
 #include "Synth/Presets.h"
+#include "WindowPlacement.h"
 
 #include <cmath>
 
@@ -207,15 +208,77 @@ EraEditor::EraEditor (EraAudioProcessor& processor)
     setLookAndFeel (laf.get());
     setWantsKeyboardFocus (true);
     build();
-    setSize (1200, 820);
+    setSize (designWidth, designHeight);
+    era::EditorSizeLimits limits { minWidth, minHeight, designMaxWidth, designMaxHeight };
+    era::fitEditorSizeToDisplays (*this, limits);
+    minWidth = limits.minW;
+    minHeight = limits.minH;
     setResizable (true, true);
-    setResizeLimits (980, 680, 2000, 1360);
+    setResizeLimits (minWidth, minHeight, designMaxWidth, designMaxHeight);
     startTimerHz (30);
 }
 
 EraEditor::~EraEditor()
 {
+    ++screenPlacementGeneration;
     setLookAndFeel (nullptr);
+}
+
+void EraEditor::parentHierarchyChanged()
+{
+    if (isShowing())
+        scheduleScreenPlacement();
+}
+
+void EraEditor::visibilityChanged()
+{
+    if (! isShowing())
+    {
+        ++screenPlacementGeneration;
+        screenPlacementPending = false;
+        return;
+    }
+    scheduleScreenPlacement();
+}
+
+void EraEditor::scheduleScreenPlacement()
+{
+    // Hosts restore the saved window frame when the editor is attached or shown,
+    // sometimes a moment after this component becomes visible. A short burst of
+    // one-shot checks runs after that restore and then stops, so a later drag or
+    // resize is left alone. SafePointer drops the callback if the editor closes.
+    if (applyingScreenPlacement || screenPlacementPending || ! isShowing())
+        return;
+
+    screenPlacementPending = true;
+    const int generation = ++screenPlacementGeneration;
+    juce::Component::SafePointer<EraEditor> safe (this);
+    // The last check is only there to catch a host that writes the saved frame
+    // again in response to the size change on an earlier check.
+    for (const int delayMs : { 0, 150, 500, 1000 })
+    {
+        const bool lastAttempt = delayMs == 1000;
+        juce::Timer::callAfterDelay (delayMs, [safe, generation, lastAttempt] {
+            if (safe != nullptr)
+                safe->applyScreenPlacement (generation, lastAttempt);
+        });
+    }
+}
+
+void EraEditor::applyScreenPlacement (int generation, bool lastAttempt)
+{
+    if (generation != screenPlacementGeneration)
+        return;
+    if (lastAttempt)
+        screenPlacementPending = false;
+    if (applyingScreenPlacement || ! isShowing())
+        return;
+
+    const juce::ScopedValueSetter<bool> guard (applyingScreenPlacement, true);
+    era::EditorSizeLimits limits { minWidth, minHeight, designMaxWidth, designMaxHeight };
+    era::recoverEditorWindow (*this, limits);
+    minWidth = limits.minW;
+    minHeight = limits.minH;
 }
 
 void EraEditor::styleKnob (juce::Slider& slider) const

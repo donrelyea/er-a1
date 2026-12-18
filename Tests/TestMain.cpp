@@ -1,6 +1,7 @@
 #include "Midi/MidiFileWriter.h"
 #include "Synth/Presets.h"
 #include "Synth/Voice.h"
+#include "WindowFit.h"
 
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,16 @@ void expect (bool cond, const char* msg)
         std::cerr << "FAIL " << msg << "\n";
         ++fails;
     }
+}
+
+void expectRect (era::ScreenRect got, era::ScreenRect want, const char* msg)
+{
+    if (got == want)
+        return;
+    std::cerr << "FAIL " << msg
+              << " got " << got.x << "," << got.y << " " << got.w << "x" << got.h
+              << " want " << want.x << "," << want.y << " " << want.w << "x" << want.h << "\n";
+    ++fails;
 }
 
 void testRouting()
@@ -249,6 +260,173 @@ void testVoice()
     expect (wildOk, "random patches stay finite");
 }
 
+era::FitWindowRequest windowOn (era::ScreenRect frame, int chromeTop, const era::ScreenRect* areas, int count, int primary = 0)
+{
+    era::FitWindowRequest request;
+    request.frame = frame;
+    request.content = { frame.x, frame.y + chromeTop, frame.w, frame.h - chromeTop };
+    request.minContentW = 980;
+    request.minContentH = 680;
+    request.maxContentW = 2000;
+    request.maxContentH = 1360;
+    request.workAreas = areas;
+    request.workAreaCount = count;
+    request.primaryIndex = primary;
+    request.grabWidth = 64;
+    return request;
+}
+
+void testWindowFit()
+{
+    using era::ScreenRect;
+
+    const ScreenRect laptop { 0, 25, 1920, 1055 };
+    const ScreenRect offRight = windowOn ({ 3000, 100, 1200, 848 }, 28, &laptop, 1).frame;
+    {
+        const auto request = windowOn (offRight, 28, &laptop, 1);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (fitted.moved && ! fitted.resized && ! fitted.relaxedMinimum, "off-screen window is moved, not resized");
+        expectRect (fitted.frame, { 720, 100, 1200, 848 }, "off-screen window slides onto the display");
+        expectRect (fitted.content, { 720, 128, 1200, 820 }, "content keeps its chrome offset");
+    }
+
+    const ScreenRect desktop { 0, 0, 1920, 1080 };
+    const ScreenRect secondary { 1920, 0, 1920, 1080 };
+    const ScreenRect pair[] = { desktop, secondary };
+    {
+        const auto request = windowOn ({ 2100, 80, 900, 640 }, 28, pair, 2, 0);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (! fitted.moved && ! fitted.resized, "window on a secondary display stays there");
+        expectRect (fitted.frame, request.frame, "secondary frame unchanged");
+    }
+
+    {
+        const ScreenRect upper { 80, -1400, 1600, 1300 };
+        const ScreenRect stacked[] = { desktop, upper };
+        const auto request = windowOn ({ 150, -1000, 700, 500 }, 24, stacked, 2, 0);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (! fitted.moved && ! fitted.resized, "window on a display above the primary stays there");
+    }
+
+    {
+        // 320px of the title bar is on the desktop; the body hangs off the right. Leave it.
+        const auto request = windowOn ({ 1600, 100, 500, 400 }, 22, &desktop, 1);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (! fitted.moved && ! fitted.resized, "a grabbable title bar that hangs off is left alone");
+    }
+
+    {
+        const auto request = windowOn ({ 1900, 100, 500, 400 }, 22, &desktop, 1);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (fitted.moved && ! fitted.resized, "a few pixels of title bar is not grabbable");
+        expectRect (fitted.frame, { 1420, 100, 500, 400 }, "tiny edge is pulled fully on screen");
+    }
+
+    {
+        const ScreenRect work { 0, 40, 1440, 800 };
+        const auto request = windowOn ({ 100, 36, 800, 500 }, 30, &work, 1);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (fitted.moved && ! fitted.resized, "title bar clipped by the menu bar is recovered");
+        expectRect (fitted.frame, { 100, 40, 800, 500 }, "title bar sits inside the work area");
+    }
+
+    {
+        const ScreenRect small { 0, 0, 1000, 700 };
+        auto request = windowOn ({ 50, 40, 1200, 848 }, 28, &small, 1);
+        request.minContentW = 980;
+        request.minContentH = 680;
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (fitted.resized && fitted.relaxedMinimum, "window shrinks below the minimum when the display cannot hold it");
+        expectRect (fitted.frame, { 17, 0, 983, 700 }, "shrunk frame is inside the small display");
+        expectRect (fitted.content, { 17, 28, 983, 672 }, "shrunk content keeps aspect and chrome");
+    }
+
+    {
+        const ScreenRect wide { 0, 0, 2000, 900 };
+        auto request = windowOn ({ 100, 50, 1200, 1000 }, 20, &wide, 1);
+        request.minContentW = 100;
+        request.minContentH = 100;
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (fitted.resized, "reachable window taller than the display shrinks");
+        expectRect (fitted.frame, { 100, 0, 1078, 900 }, "shrink keeps the left edge and clears the bottom");
+    }
+
+    {
+        const auto request = windowOn ({ 5000, 100, 400, 300 }, 20, pair, 2, 0);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (fitted.moved, "window past the last display uses the nearest one");
+        expectRect (fitted.frame, { 3440, 100, 400, 300 }, "nearest display is the secondary");
+    }
+
+    {
+        const auto request = windowOn ({ 100, -800, 400, 300 }, 20, &laptop, 1);
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expectRect (fitted.frame, { 100, 25, 400, 300 }, "window above the work area moves down");
+    }
+
+    {
+        era::FitWindowRequest request;
+        request.frame = { 10, 10, 100, 100 };
+        request.content = { 10, 30, 100, 80 };
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (! fitted.moved && ! fitted.resized, "no displays leaves the window alone");
+    }
+
+    const ScreenRect big { 0, 0, 2560, 1440 };
+    const ScreenRect little { 0, 40, 1280, 720 };
+    {
+        const ScreenRect both[] = { little, big };
+        era::FitSizeRequest size;
+        size.width = 1200;
+        size.height = 820;
+        size.minWidth = 980;
+        size.minHeight = 680;
+        size.maxWidth = 2000;
+        size.maxHeight = 1360;
+        size.chromeTop = 32;
+        size.aspect = 1200.0 / 820.0;
+        size.workAreas = both;
+        size.workAreaCount = 2;
+        const auto fitted = era::fitContentToWorkAreas (size);
+        expect (! fitted.resized && fitted.width == 1200 && fitted.height == 820,
+                "design size stays when any display can show it");
+    }
+
+    {
+        era::FitSizeRequest size;
+        size.width = 1200;
+        size.height = 820;
+        size.minWidth = 980;
+        size.minHeight = 680;
+        size.maxWidth = 2000;
+        size.maxHeight = 1360;
+        size.chromeTop = 32;
+        size.aspect = 1200.0 / 820.0;
+        size.workAreas = &little;
+        size.workAreaCount = 1;
+        const auto fitted = era::fitContentToWorkAreas (size);
+        expect (fitted.resized && ! fitted.relaxedMinimum, "design size shrinks on a smaller display");
+        expect (fitted.width == 1007 && fitted.height == 688, "small-display fit keeps aspect above the minimum");
+    }
+
+    {
+        // Aspect-fit would drop below the minimum, but the minimum itself fits.
+        const ScreenRect area { 0, 0, 1000, 760 };
+        era::FitWindowRequest request;
+        request.frame = { 0, 0, 2000, 820 };
+        request.content = request.frame;
+        request.minContentW = 980;
+        request.minContentH = 680;
+        request.maxContentW = 2000;
+        request.maxContentH = 1360;
+        request.workAreas = &area;
+        request.workAreaCount = 1;
+        const auto fitted = era::fitWindowToWorkAreas (request);
+        expect (fitted.resized && ! fitted.relaxedMinimum, "minimum size wins when it fits");
+        expectRect (fitted.content, { 0, 0, 980, 680 }, "content becomes the minimum that fits");
+    }
+}
+
 } // namespace
 
 int main()
@@ -259,6 +437,7 @@ int main()
     testPresets();
     testMidi();
     testVoice();
+    testWindowFit();
     if (fails != 0)
     {
         std::cerr << fails << " failed\n";

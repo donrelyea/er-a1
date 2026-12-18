@@ -16,6 +16,8 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     bool keyPressed (const juce::KeyPress&) override;
+    void parentHierarchyChanged() override;
+    void visibilityChanged() override;
     void setVisiblePart (int part);
 
 private:
@@ -25,6 +27,8 @@ private:
     struct DragButton;
 
     void timerCallback() override;
+    void scheduleScreenPlacement();
+    void applyScreenPlacement (int generation, bool lastAttempt);
     void build();
     void refreshChrome();
     void bindPart();
@@ -36,8 +40,20 @@ private:
     juce::File makeDragFile (int which);
     int selectedIndex() const;
 
+    static constexpr int designWidth = 1200;
+    static constexpr int designHeight = 820;
+    static constexpr int designMinWidth = 980;
+    static constexpr int designMinHeight = 680;
+    static constexpr int designMaxWidth = 2000;
+    static constexpr int designMaxHeight = 1360;
+
     EraAudioProcessor& proc;
     std::unique_ptr<Laf> laf;
+    int minWidth = designMinWidth;
+    int minHeight = designMinHeight;
+    int screenPlacementGeneration = 0;
+    bool screenPlacementPending = false;
+    bool applyingScreenPlacement = false;
     int part = 0;
     int page = 0;
     int selected = 0;
