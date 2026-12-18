@@ -43,6 +43,7 @@ else()
 endif()
 
 if(APPLE)
+    enable_language(OBJCXX)
     set(ERA1_FORMATS VST3 AU Standalone)
 else()
     set(ERA1_FORMATS VST3 Standalone)
@@ -68,7 +69,14 @@ juce_add_plugin(ERA1
 
 set(ERA1_PLUGIN_SOURCES
     Source/PluginProcessor.cpp
-    Source/PluginEditor.cpp)
+    Source/PluginEditor.cpp
+    Source/WindowPlacement.cpp)
+
+if(APPLE)
+    list(APPEND ERA1_PLUGIN_SOURCES Source/WindowPlacementMac.mm)
+elseif(WIN32)
+    list(APPEND ERA1_PLUGIN_SOURCES Source/WindowPlacementWin.cpp)
+endif()
 
 target_sources(ERA1 PRIVATE ${ERA1_PLUGIN_SOURCES})
 
